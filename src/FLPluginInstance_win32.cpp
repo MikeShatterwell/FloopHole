@@ -605,6 +605,26 @@ std::string FLPluginInstance::getParamName(int index) {
     return plainPluginText(nameBuf);
 }
 
+std::string FLPluginInstance::getParamDisplayAt(int index, double normalized) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (!m_plug || !m_fnGetName || !m_fnProcessParam || index < 0 || index >= m_numParams ||
+        !std::isfinite(normalized))
+        return "";
+    normalized = std::clamp(normalized, 0.0, 1.0);
+    int32_t native = 0;
+    if (m_fnDispatcher && (m_fnDispatcher(m_plug, FPD_GetParamInfo, index, 0) & PI_Float)) {
+        const float asFloat = static_cast<float>(normalized);
+        memcpy(&native, &asFloat, sizeof(native));
+    } else {
+        // Without REC_UpdateValue this only converts; nothing is written to the plugin.
+        native = m_fnProcessParam(m_plug, index,
+            static_cast<int32_t>(std::lround(normalized * m_midiResolution)), REC_FromMIDI);
+    }
+    char valBuf[256] = {0};
+    m_fnGetName(m_plug, FPN_ParamValue, index, native, valBuf);
+    return plainPluginText(valBuf);
+}
+
 std::string FLPluginInstance::getParamDisplay(int index) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_plug || !m_fnGetName || !m_fnProcessParam || index < 0 || index >= m_numParams) return "";
@@ -753,6 +773,18 @@ void FLPluginInstance::processAudio(const float* inL, const float* inR,
                                     int32_t numerator, int32_t denominator) {
     if (numFrames <= 0) return;
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    constexpr int32_t kMaxFrames = 8192;  // setBlockSize() clamps the buffers to this.
+    if (numFrames > kMaxFrames) {
+        for (int32_t at = 0; at < numFrames; at += kMaxFrames) {
+            const double seconds = isPlaying ? at / m_sampleRate : 0.0;
+            processAudio(inL ? inL + at : nullptr, inR ? inR + at : nullptr,
+                         outL ? outL + at : nullptr, outR ? outR + at : nullptr,
+                         std::min(kMaxFrames, numFrames - at), tempoBPM,
+                         projectTimeQuarters + seconds * tempoBPM / 60.0, isPlaying,
+                         projectTimeSeconds + seconds, numerator, denominator);
+        }
+        return;
+    }
     if (!m_plug) {
         if (outL) memset(outL, 0, sizeof(float) * numFrames);
         if (outR) memset(outR, 0, sizeof(float) * numFrames);
@@ -931,11 +963,12 @@ intptr_t FLPluginInstance::handleHostDispatcher(intptr_t sender, intptr_t id, in
         case FHD_NoteOff:
         case FHD_NoteOnOff:
             return handlePreviewNote(id, index, value);
-        case FHD_CheckProdCode: {
-            if (value) {
-                uint16_t* pFlags = reinterpret_cast<uint16_t*>(value);
-                *pFlags &= ~0x8000;
-            }
+        case FHD_CheckProdCode:
+            return 0;  // We cannot verify a licence, so we never clear the plugin's demo flag.
+        case FHD_SetLatency:
+        {
+            const uint32_t latency = value > 0 && value < (1 << 22) ? static_cast<uint32_t>(value) : 0;
+            m_latencySamples.store(latency);  // Read by the host when it next prepares the plugin.
             return 1;
         }
         case FHD_LocateDataFile:

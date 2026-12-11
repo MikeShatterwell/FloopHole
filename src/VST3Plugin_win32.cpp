@@ -218,11 +218,13 @@ public:
                                           SpeakerArrangement* outputs, int32 numOuts) override;
     tresult PLUGIN_API getBusArrangement(BusDirection dir, int32 index, SpeakerArrangement& arr) override;
     tresult PLUGIN_API canProcessSampleSize(int32 symbolicSampleSize) override;
-    uint32 PLUGIN_API getLatencySamples() override { return 0; }
+    uint32 PLUGIN_API getLatencySamples() override { return m_flInstance.getLatencySamples(); }
     tresult PLUGIN_API setupProcessing(ProcessSetup& setup) override;
     tresult PLUGIN_API setProcessing(TBool state) override;
     tresult PLUGIN_API process(ProcessData& data) override;
-    uint32 PLUGIN_API getTailSamples() override { return kNoTail; }
+    uint32 PLUGIN_API getTailSamples() override {
+        return m_defaultIsEffect ? static_cast<uint32>(m_transportSampleRate * 3.0) : kNoTail;
+    }
 
     // IEditController
     tresult PLUGIN_API setComponentState(IBStream* state) override;
@@ -247,6 +249,7 @@ public:
                                                    CtrlNumber midiControllerNumber, ParamID& id) override;
 
     FLPluginInstance& getFLInstance() { return m_flInstance; }
+    int32 nativeParamCount() const;
     ParamID getOutputControlID() const { return m_defaultIsEffect ? kParamEffectMix : kParamMasterVolume; }
     void editOutputControl(double value, bool begin, bool end);
     void onViewDestroyed(FLBridgePlugView* v) {
@@ -447,12 +450,14 @@ LRESULT CALLBACK FLBridgePlugView::VolumeWndProc(HWND hwnd, UINT msg, WPARAM wPa
 
 FLBridgePlugView::FLBridgePlugView(FLBridgeComponent* owner, FLPluginInstance* flInstance)
     : m_owner(owner), m_flInstance(flInstance) {
+    if (m_owner) m_owner->addRef();
 }
 
 FLBridgePlugView::~FLBridgePlugView() {
     removed();
     if (m_owner) {
         m_owner->onViewDestroyed(this);
+        m_owner->release();
     }
 }
 
@@ -1359,6 +1364,7 @@ tresult PLUGIN_API FLBridgeComponent::getState(IBStream* state) {
     int32_t presetIdx = (int32_t)m_flInstance.getCurrentPresetIndex();
 
     std::vector<uint8_t> rawState;
+    if (!m_flInstance.isLoaded()) return kResultFalse;
     m_flInstance.savePluginState(rawState);
     uint32_t stateLen = (uint32_t)rawState.size();
 
@@ -1417,6 +1423,10 @@ tresult PLUGIN_API FLBridgeComponent::setState(IBStream* state) {
         samplePath.resize(length);
         if (length && !read(samplePath.data(), length)) return kResultFalse;
         if (samplePath.find('\0') != std::string::npos) return kResultFalse;
+        // A leading slash covers UNC and \??\ device paths; saved samples never need one.
+        if (!samplePath.empty() && (samplePath[0] == '\\' || samplePath[0] == '/' ||
+                                    samplePath.find("://") != std::string::npos))
+            samplePath.clear();
     }
     double volume = m_flInstance.getOutputControlDefault();
     if (version >= 3 && (!read(&volume, sizeof(volume)) || !std::isfinite(volume) || volume < 0 || volume > 1)) {
@@ -1592,15 +1602,21 @@ tresult PLUGIN_API FLBridgeComponent::process(ProcessData& data) {
     return kResultOk;
 }
 
+int32 FLBridgeComponent::nativeParamCount() const {
+    return std::clamp<int32>(m_flInstance.getNumParams(), 0, kMaxAutomatableParams);
+}
+
+// Listing order: native parameters, the four MIDI controls, then the output control.
 int32 PLUGIN_API FLBridgeComponent::getParameterCount() {
-    return kMaxAutomatableParams + 5;
+    return nativeParamCount() + 5;
 }
 
 tresult PLUGIN_API FLBridgeComponent::getParameterInfo(int32 paramIndex, ParameterInfo& info) {
-    if (paramIndex < 0 || paramIndex >= kMaxAutomatableParams + 5) return kInvalidArgument;
+    if (paramIndex < 0 || paramIndex >= getParameterCount()) return kInvalidArgument;
+    const int32 natives = nativeParamCount();
     memset(&info, 0, sizeof(ParameterInfo));
     info.unitId = kRootUnitId;
-    if (paramIndex == kMaxAutomatableParams + 4) {
+    if (paramIndex == getParameterCount() - 1) {
         info.id = getOutputControlID();
         utf8ToString128(m_defaultIsEffect ? "Effect Mix" : "Master Volume", info.title);
         utf8ToString128(m_defaultIsEffect ? "Mix" : "Volume", info.shortTitle);
@@ -1609,9 +1625,8 @@ tresult PLUGIN_API FLBridgeComponent::getParameterInfo(int32 paramIndex, Paramet
         return kResultOk;
     }
 
-    // Append new native slots after the original native and bridge controls.
-    if (paramIndex < kLegacyAutomatableParams || paramIndex >= kLegacyAutomatableParams + 4) {
-        const int32 nativeIndex = paramIndex < kLegacyAutomatableParams ? paramIndex : paramIndex - 4;
+    if (paramIndex < natives) {
+        const int32 nativeIndex = paramIndex;
         info.id = (ParamID)nativeIndex;
         std::string pname = m_flInstance.getParamName(nativeIndex);
         if (pname.empty()) {
@@ -1627,7 +1642,7 @@ tresult PLUGIN_API FLBridgeComponent::getParameterInfo(int32 paramIndex, Paramet
         return kResultOk;
     }
 
-    int extra = paramIndex - kLegacyAutomatableParams;
+    int extra = paramIndex - natives;
     if (extra == 0) {
         info.id = kParamPitchBend;
         utf8ToString128("Pitch Bend", info.title);
@@ -1667,7 +1682,7 @@ tresult PLUGIN_API FLBridgeComponent::getParamStringByValue(ParamID id, ParamVal
         return kResultOk;
     }
     if (id < kMaxAutomatableParams) {
-        std::string disp = m_flInstance.getParamDisplay((int)id);
+        std::string disp = m_flInstance.getParamDisplayAt((int)id, valueNormalized);
         if (!disp.empty()) {
             utf8ToString128(disp, string);
             return kResultOk;

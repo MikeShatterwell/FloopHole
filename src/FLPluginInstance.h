@@ -50,6 +50,8 @@ public:
     bool isGenerator() const { return m_isGenerator; }
     bool isInstrument() const { return m_isInstrument; }
     int getNumParams() const { return m_numParams; }
+    uint32_t getLatencySamples() const { return m_latencySamples.load(); }
+    std::string getParamDisplayAt(int index, double normalized);
 
     // Audio & transport configuration
     void setSampleRate(double sampleRate);
@@ -170,6 +172,7 @@ private:
     std::string m_activePluginDir;
     std::string m_activePresetDir;
     int m_numParams = 0;
+    std::atomic<uint32_t> m_latencySamples{0};
     int32_t m_pluginFlags = FPF_NewVoiceParams;
     int32_t m_midiResolution = FromMIDI_Max;
 

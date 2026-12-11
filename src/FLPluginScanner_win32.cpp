@@ -155,15 +155,6 @@ bool FLPluginScanner::initialize(bool loadNative, bool rescan) {
             const char* path = std::getenv(variable);
             if (path && *path) bases.push_back((std::filesystem::u8path(path) / "Image-Line").u8string());
         }
-        const DWORD drives = GetLogicalDrives();
-        for (int i = 0; i < 26; ++i) {
-            if (!(drives & (1u << i))) continue;
-            std::string drive = "A:\\";
-            drive[0] += i;
-            if (GetDriveTypeA(drive.c_str()) != DRIVE_FIXED) continue;
-            bases.push_back(drive + "Program Files\\Image-Line");
-            bases.push_back(drive + "Program Files (x86)\\Image-Line");
-        }
         auto candidates = findInstallations(bases);
         candidates.insert(candidates.end(), registered.begin(), registered.end());
         sortInstallations(candidates);
@@ -244,6 +235,8 @@ bool FLPluginScanner::initialize(bool loadNative, bool rescan) {
                 }
             }
         }
+        // Plugins load Shared DLLs by name later; leave only the chosen install's folder searched.
+        if (pSetDllDir && dirExists(flShared)) pSetDllDir(std::filesystem::u8path(flShared).c_str());
         m_initialized = true;
     }
 
