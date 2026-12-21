@@ -10,6 +10,8 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <commdlg.h>
+#include <commctrl.h>
+#pragma comment(lib, "comctl32.lib")
 #include <shlobj.h>
 #include <filesystem>
 
@@ -171,6 +173,33 @@ private:
     HWND resolveFallbackTarget() const;
     bool dispatchEditorKeyDown(UINT vk, char16 key, int16 keyCode, int16 modifiers);
     bool dispatchEditorKeyUp(UINT vk, int16 keyCode, int16 modifiers);
+    int eqBand = -1;
+    POINT eqStart{};
+    double eqGain = 0, eqFrequency = 0;
+    bool eqMouse(const MSG& message);
+    static LRESULT CALLBACK eqProc(HWND w, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+        auto* view = reinterpret_cast<FLBridgePlugView*>(data);
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(w, eqProc, id);
+        if (message == WM_CAPTURECHANGED && w == view->m_pluginHostHwnd) view->endEqDrag();
+        if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_MOUSEMOVE) {
+            MSG msg{w, message, wp, lp, 0, {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))}};
+            ClientToScreen(w, &msg.pt);
+            if (view->eqMouse(msg)) return 0;
+        }
+        return DefSubclassProc(w, message, wp, lp);
+    }
+    void watchGraph(bool attach) {
+        if (!m_pluginHostHwnd || !m_flInstance || m_flInstance->getPluginName().find("Parametric EQ 2") == std::string::npos) return;
+        auto watch = [](HWND w, LPARAM data) -> BOOL {
+            if (data) SetWindowSubclass(w, eqProc, 1, data);
+            else RemoveWindowSubclass(w, eqProc, 1);
+            return TRUE;
+        };
+        const auto data = attach ? reinterpret_cast<LPARAM>(this) : 0;
+        watch(m_pluginHostHwnd, data);
+        EnumChildWindows(m_pluginHostHwnd, watch, data);
+    }
+    void endEqDrag();
     void onHookMouseDown(HWND clickedHwnd);
     bool handleHookKeyMessage(const MSG& msg);
     static LRESULT CALLBACK GetMsgHookProc(int code, WPARAM wParam, LPARAM lParam);
@@ -252,6 +281,18 @@ public:
     int32 nativeParamCount() const;
     ParamID getOutputControlID() const { return m_defaultIsEffect ? kParamEffectMix : kParamMasterVolume; }
     void editOutputControl(double value, bool begin, bool end);
+    void eqGesture(int band, bool begin) {
+        if (!m_componentHandler) return;
+        for (auto id : {band, band + 7}) {
+            if (begin) m_componentHandler->beginEdit(id);
+            else m_componentHandler->endEdit(id);
+        }
+    }
+    void moveEq(int id, double value) {
+        value = std::clamp(value, 0.0, 1.0);
+        m_flInstance.setParamNormalized(id, value, true);
+        if (m_componentHandler) m_componentHandler->performEdit(id, value);
+    }
     void onViewDestroyed(FLBridgePlugView* v) {
         if (m_activeView == v) m_activeView = nullptr;
     }
@@ -680,6 +721,57 @@ bool FLBridgePlugView::dispatchEditorKeyUp(UINT vk, int16 keyCode, int16 modifie
     return handled;
 }
 
+// The native EQ waits for FL's host drag service after a node press. In a
+// VST3 host own just the seven graph handles, leaving menus and sliders native.
+void FLBridgePlugView::endEqDrag() {
+    if (eqBand < 0) return;
+    const int band = eqBand;
+    eqBand = -1;
+    if (GetCapture() == m_pluginHostHwnd) ReleaseCapture();
+    m_owner->eqGesture(band, false);
+}
+
+bool FLBridgePlugView::eqMouse(const MSG& msg) {
+    if (!m_pluginHostHwnd || !m_flInstance) return false;
+    if (eqBand < 0 && (msg.message != WM_LBUTTONDOWN ||
+        (msg.hwnd != m_pluginHostHwnd && !IsChild(m_pluginHostHwnd, msg.hwnd)) ||
+        m_flInstance->getPluginName().find("Parametric EQ 2") == std::string::npos)) return false;
+    POINT point = msg.pt;
+    ScreenToClient(m_pluginHostHwnd, &point);
+    // The graph expands with the editor, retaining fixed gutters for the controls.
+    const double scale = GetDpiForWindow(m_pluginHostHwnd) / 96.0;
+    const double width = m_plugWidth - 200.0 * scale, height = m_plugHeight - 104.0 * scale;
+    if (width <= 0 || height <= 0) return false;
+    if (eqBand < 0) {
+        double nearest = 14 * 14 * scale * scale;
+        for (int i = 0; i != 7; ++i) {
+            const auto gain = m_flInstance->getParamNormalized(i);
+            const auto freq = m_flInstance->getParamNormalized(i + 7);
+            const double dx = point.x - (7 * scale + freq * width);
+            const double dy = point.y - (33 * scale + (1 - gain) * height);
+            if (dx * dx + dy * dy >= nearest) continue;
+            nearest = dx * dx + dy * dy;
+            eqBand = i;
+            eqGain = gain;
+            eqFrequency = freq;
+        }
+        if (eqBand < 0) return false;
+        eqStart = point;
+        SetCapture(m_pluginHostHwnd);
+        if (GetCapture() != m_pluginHostHwnd) { eqBand = -1; return false; }
+        m_owner->eqGesture(eqBand, true);
+        return true;
+    }
+    if (GetCapture() != m_pluginHostHwnd) { endEqDrag(); return false; }
+    if (msg.message == WM_MOUSEMOVE || msg.message == WM_LBUTTONUP) {
+        m_owner->moveEq(eqBand + 7, eqFrequency + (point.x - eqStart.x) / width);
+        m_owner->moveEq(eqBand, eqGain - (point.y - eqStart.y) / height);
+        if (msg.message == WM_LBUTTONUP) endEqDrag();
+        return true;
+    }
+    return false;
+}
+
 void FLBridgePlugView::onHookMouseDown(HWND clickedHwnd) {
     if (!m_pluginHostHwnd || !IsWindow(m_pluginHostHwnd)) return;
     const bool insidePlugin = clickedHwnd &&
@@ -891,12 +983,15 @@ tresult PLUGIN_API FLBridgePlugView::attached(void* parent, FIDString type) {
         }
     }
 
+    watchGraph(true);
     registerKeyboardHook();
     SetTimer(m_rootHwnd, kTimerIdIdle, 16, nullptr);
     return kResultOk;
 }
 
 tresult PLUGIN_API FLBridgePlugView::removed() {
+    endEqDrag();
+    watchGraph(false);
     unregisterKeyboardHook();
     m_editorKeyboardFocused = false;
     m_lastPluginTargetHwnd = nullptr;
@@ -1168,6 +1263,7 @@ void FLBridgePlugView::promptSaveFstFile() {
 }
 
 void FLBridgePlugView::onTimerTick() {
+    if (eqBand >= 0 && GetCapture() != m_pluginHostHwnd) endEqDrag();
     if (m_drawnVolume != getOutputControlValue()) {
         m_drawnVolume = getOutputControlValue();
         if (m_volumeKnob) InvalidateRect(m_volumeKnob, nullptr, FALSE);

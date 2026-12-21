@@ -409,11 +409,23 @@ void FLPluginInstance::setParamNormalized(int index, double normValue, bool from
     const int32_t midiValue = static_cast<int32_t>(
         std::lround(std::clamp(normValue, 0.0, 1.0) * m_midiResolution));
     int32_t flags = REC_UpdateValue | REC_FromMIDI;
+#ifdef _WIN32
+    // The render thread must never synchronously repaint the native window.
+    if (fromUI && m_editorThread.load() == GetCurrentThreadId()) flags |= REC_UpdateControl;
+    else if (m_editorOpen && index < static_cast<int>(m_pendingEdits.size()))
+        m_pendingEdits[index].repaint.store(true, std::memory_order_release);
+#else
     if (fromUI || m_editorOpen) flags |= REC_UpdateControl;
+#endif
     m_fnProcessParam(m_plug, index, midiValue, flags);
 }
 
 void FLPluginInstance::handleOnParamChanged(intptr_t sender, int32_t index, int32_t value) {
+#ifdef _WIN32
+    if (index >= 0 && index < static_cast<int>(m_pendingEdits.size()) &&
+        m_editorThread.load(std::memory_order_acquire) == GetCurrentThreadId())
+        m_pendingEdits[index].native.store(static_cast<uint32_t>(value), std::memory_order_release);
+#else
     double normalized;
     std::function<void(int, double)> callback;
     {
@@ -423,6 +435,7 @@ void FLPluginInstance::handleOnParamChanged(intptr_t sender, int32_t index, int3
         callback = onParamChangedFromPlug;
     }
     callback(index, normalized);
+#endif
 }
 
 intptr_t FLPluginInstance::handlePackDataFile(intptr_t value) {

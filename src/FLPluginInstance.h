@@ -205,6 +205,17 @@ private:
 
     bool m_editorOpen = false;
 #ifdef _WIN32
+    // FL calls OnParamChanged inside its native mouse and parameter handlers.
+    // Do not re-enter ProcessParam, acquire the render lock or call the VST host there.
+    struct PendingEdit {
+        std::atomic<int64_t> native{-1};
+        std::atomic<bool> repaint{false};
+    };
+    std::array<PendingEdit, 2048> m_pendingEdits{};
+    std::atomic<unsigned long> m_editorThread{0};
+    bool m_dispatchingEdits = false;
+#endif
+#ifdef _WIN32
     std::atomic<bool> m_editorWantsKeyboard{false};
 #endif
     void* m_parentNSView = nullptr;

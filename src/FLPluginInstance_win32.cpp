@@ -840,6 +840,11 @@ bool FLPluginInstance::attachEditorToNSView(void* parentHwnd, int& outWidth, int
 
     // On Windows, FPD_ShowEditor takes the parent HWND directly and sets m_plug->EditorHandle (+0x18)
     m_fnDispatcher(m_plug, FPD_ShowEditor, 0, (intptr_t)hParent);
+    for (auto& edit : m_pendingEdits) {
+        edit.native.store(-1);
+        edit.repaint.store(false);
+    }
+    m_editorThread.store(GetCurrentThreadId());
     m_editorOpen = true;
     if (m_pluginName == "Edison" || m_pluginName == "Fruity NoteBook" || m_pluginName == "Fruity NoteBook 2") {
         m_editorWantsKeyboard.store(true, std::memory_order_relaxed);
@@ -909,6 +914,7 @@ void FLPluginInstance::setEditorFocus(bool focused) {
 void FLPluginInstance::detachEditor() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_plug || !m_fnDispatcher || !m_editorOpen) return;
+    m_editorThread.store(0);
     m_fnDispatcher(m_plug, FPD_ShowEditor, 0, 0);
     m_editorOpen = false;
     m_editorWantsKeyboard.store(false, std::memory_order_relaxed);
@@ -917,6 +923,25 @@ void FLPluginInstance::detachEditor() {
 void FLPluginInstance::idleEditor() {
     std::unique_lock<std::recursive_mutex> lock(m_mutex, std::try_to_lock);
     if (!lock.owns_lock() || !m_plug || !m_editorOpen) return;
+    if (m_dispatchingEdits) return;
+    m_dispatchingEdits = true;
+    struct Reset { bool& value; ~Reset() { value = false; } } reset{m_dispatchingEdits};
+    const auto generation = m_pluginGeneration;
+    const bool dragging = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    for (int i = 0; i < m_numParams && i < static_cast<int>(m_pendingEdits.size()); ++i) {
+        auto& edit = m_pendingEdits[i];
+        const auto raw = edit.native.exchange(-1, std::memory_order_acq_rel);
+        if (raw >= 0 && onParamChangedFromPlug && m_fnProcessParam) {
+            const auto value = nativeParamToNormalized(i, static_cast<int32_t>(raw));
+            auto send = onParamChangedFromPlug;
+            lock.unlock();
+            send(i, value);
+            if (!lock.try_lock() || !m_plug || !m_editorOpen || generation != m_pluginGeneration) return;
+        } else if (!dragging && edit.repaint.exchange(false) && m_fnProcessParam) {
+            const auto current = m_fnProcessParam(m_plug, i, 0, REC_GetValue);
+            m_fnProcessParam(m_plug, i, current, REC_UpdateControl);
+        }
+    }
     if (m_fnIdle) {
         m_fnIdle(m_plug);
     }
